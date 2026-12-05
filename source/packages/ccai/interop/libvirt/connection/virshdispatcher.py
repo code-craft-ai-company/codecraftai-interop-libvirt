@@ -187,7 +187,8 @@ class VirshDispatcher:
         return rtnval
 
     def probe(self, *, args: List[str],
-              stdin: Optional[str] = None) -> Optional[str]:
+              stdin: Optional[str] = None,
+              timeout: Optional[float] = None) -> Optional[str]:
         """
             Run a ``virsh`` command, tolerating operation failures.
 
@@ -197,6 +198,8 @@ class VirshDispatcher:
 
             :param args: The virsh sub-command and its arguments.
             :param stdin: Optional text fed to the command's stdin.
+            :param timeout: Optional command timeout in seconds; a timed-out
+                probe raises :class:`LibvirtConnectionError`.
 
             :returns: The captured stdout text, or ``None`` when the
                 command failed for a non-connection reason.
@@ -204,7 +207,7 @@ class VirshDispatcher:
             :raises: :class:`LibvirtConnectionError` when the hypervisor
                 could not be reached.
         """
-        result = self.dispatch(args=args, stdin=stdin)
+        result = self.dispatch(args=args, stdin=stdin, timeout=timeout)
 
         if result.timed_out is True or result.exit_code != 0:
             if result.timed_out is False and \

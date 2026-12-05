@@ -193,6 +193,11 @@ class DomainXmlComposer:
             lines.append("    <boot dev='cdrom'/>")
         lines.append("  </os>")
 
+        if spec.acpi is True:
+            lines.append("  <features>")
+            lines.append("    <acpi/>")
+            lines.append("  </features>")
+
         if spec.metadata_xml is not None and len(spec.metadata_xml) > 0:
             safe_metadata = self._validate_metadata_fragment(
                 metadata_xml=spec.metadata_xml,

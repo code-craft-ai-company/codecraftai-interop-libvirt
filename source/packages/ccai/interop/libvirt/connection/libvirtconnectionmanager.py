@@ -126,7 +126,8 @@ class LibvirtConnectionManager:
 
             :param args: The virsh sub-command and its arguments.
             :param stdin: Optional text fed to the command's stdin.
-            :param aspects: The :class:`AspectsNative` carrier.
+            :param aspects: The :class:`AspectsNative` carrier; its
+                ``connection_timeout`` bounds the command execution.
 
             :returns: The captured stdout, or ``None`` on operation
                 failure.
@@ -134,7 +135,8 @@ class LibvirtConnectionManager:
             :raises: :class:`LibvirtConnectionError`
         """
         self._require_open()
-        rtnval = self._dispatcher.probe(args=args, stdin=stdin)
+        rtnval = self._dispatcher.probe(args=args, stdin=stdin,
+                                        timeout=aspects.connection_timeout)
         return rtnval
 
     def close(self, *,

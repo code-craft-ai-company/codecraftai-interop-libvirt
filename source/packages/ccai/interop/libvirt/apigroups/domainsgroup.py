@@ -15,6 +15,7 @@ import os
 import time
 
 from typing import Dict, List, Optional
+from xml.etree import ElementTree
 
 from ccai.interop.libvirt.aspectslibvirt import (
     AspectsNative, DEFAULT_LIBVIRT_ASPECTS
@@ -62,6 +63,32 @@ def _xml_attribute_present(haystack: str, attribute: str, value: str) -> bool:
     single_quoted = "{}='{}'".format(attribute, value)
     double_quoted = '{}="{}"'.format(attribute, value)
     rtnval = single_quoted in haystack or double_quoted in haystack
+    return rtnval
+
+
+def _interface_mac(domain_xml: str, mac: str) -> Optional[str]:
+    """
+        Find the interface whose MAC address matches, comparing MAC values
+        case-insensitively (libvirt formats MACs in lower case and parses
+        them case-insensitively).
+
+        :param domain_xml: The ``dumpxml`` document.
+        :param mac: The MAC address to look for, in any letter case.
+
+        :returns: The MAC address exactly as written in the domain XML, or
+            ``None`` when no interface carries it.
+    """
+    wanted = mac.strip().lower()
+    root = ElementTree.fromstring(domain_xml)
+    for interface in root.iter("interface"):
+        mac_node = interface.find("mac")
+        if mac_node is None:
+            continue
+        address = mac_node.get("address")
+        if address is not None and address.strip().lower() == wanted:
+            rtnval = address
+            return rtnval
+    rtnval = None
     return rtnval
 
 
@@ -268,7 +295,11 @@ class DomainsGroup:
                       aspects: AspectsNative = DEFAULT_LIBVIRT_ASPECTS
                       ) -> None:
         """
-            Start a defined domain.  Already-running is a no-op.
+            Start a defined domain.
+
+            A shut-off domain is started, a paused domain is resumed, a
+            pm-suspended domain is woken, and an otherwise active domain
+            (running, blocked, in shutdown) is left alone.
 
             :param name: The domain name.
             :param aspects: The :class:`AspectsNative` carrier.
@@ -279,7 +310,14 @@ class DomainsGroup:
 
         def _operation() -> None:
             fields = self._require_fields(name=name, aspects=aspects)
-            if self._domain_state(fields=fields) != "running":
+            state = self._domain_state(fields=fields)
+            if state == "paused":
+                manager.run(args=["resume", name], aspects=aspects,
+                            description="create_domain")
+            elif state == "pmsuspended":
+                manager.run(args=["dompmwakeup", name], aspects=aspects,
+                            description="create_domain")
+            elif state not in ("running", "blocked", "shutdown"):
                 manager.run(args=["start", name], aspects=aspects,
                             description="create_domain")
             return None
@@ -317,6 +355,10 @@ class DomainsGroup:
         """
             Forcefully stop a domain.  Already-stopped is a no-op.
 
+            Every state other than ``shutoff`` (running, paused,
+            pm-suspended, blocked, in shutdown, crashed...) is an active
+            domain and is destroyed.
+
             :param name: The domain name.
             :param aspects: The :class:`AspectsNative` carrier.
 
@@ -326,7 +368,7 @@ class DomainsGroup:
 
         def _operation() -> None:
             fields = self._require_fields(name=name, aspects=aspects)
-            if self._domain_state(fields=fields) == "running":
+            if self._domain_state(fields=fields) != "shutoff":
                 manager.run(args=["destroy", name], aspects=aspects,
                             description="destroy_domain")
             return None
@@ -410,8 +452,8 @@ class DomainsGroup:
         """
             Undefine a domain, idempotently.
 
-            Undefining an unknown domain is a no-op.  A running domain
-            is destroyed first.
+            Undefining an unknown domain is a no-op.  An active domain (any
+            state other than ``shutoff``) is destroyed first.
 
             :param name: The domain name.
             :param aspects: The :class:`AspectsNative` carrier.
@@ -424,7 +466,7 @@ class DomainsGroup:
             fields = self._find_fields(name=name, aspects=aspects)
             if fields is None:
                 return None
-            if self._domain_state(fields=fields) == "running":
+            if self._domain_state(fields=fields) != "shutoff":
                 manager.run(args=["destroy", name], aspects=aspects,
                             description="undefine_domain")
             manager.run(args=["undefine", name], aspects=aspects,
@@ -527,8 +569,8 @@ class DomainsGroup:
         """
             Attach a network interface to a domain, idempotently.
 
-            When an interface with the same MAC is already attached the
-            call is a no-op.
+            When an interface with the same MAC (compared
+            case-insensitively) is already attached the call is a no-op.
 
             :param domain_name: The domain name.
             :param spec: The :class:`LibvirtNicSpec`.
@@ -545,8 +587,7 @@ class DomainsGroup:
             self._require_fields(name=domain_name, aspects=aspects)
             current = self._current_xml(name=domain_name, aspects=aspects)
             if spec.mac_address is not None:
-                if _xml_attribute_present(current, "address",
-                                          spec.mac_address):
+                if _interface_mac(current, spec.mac_address) is not None:
                     return None
             manager.run(args=["attach-device", domain_name, "/dev/stdin"],
                         stdin=device_xml, aspects=aspects,
@@ -563,8 +604,8 @@ class DomainsGroup:
         """
             Detach a network interface from a domain, idempotently.
 
-            When no interface with the given MAC is attached the call is
-            a no-op.
+            When no interface with the given MAC (compared
+            case-insensitively) is attached the call is a no-op.
 
             :param domain_name: The domain name.
             :param mac: The MAC address of the interface to detach.
@@ -573,16 +614,18 @@ class DomainsGroup:
             :returns: ``None``.
         """
         manager = self._connection_manager
-        spec = LibvirtNicSpec(network_name="default", mac_address=mac)
-        device_xml = os.linesep.join(
-            self._composer._compose_nic(nic=spec)
-        )
 
         def _operation() -> None:
             self._require_fields(name=domain_name, aspects=aspects)
             current = self._current_xml(name=domain_name, aspects=aspects)
-            if not _xml_attribute_present(current, "address", mac):
+            attached_mac = _interface_mac(current, mac)
+            if attached_mac is None:
                 return None
+            spec = LibvirtNicSpec(network_name="default",
+                                  mac_address=attached_mac)
+            device_xml = os.linesep.join(
+                self._composer._compose_nic(nic=spec)
+            )
             manager.run(args=["detach-device", domain_name, "/dev/stdin"],
                         stdin=device_xml, aspects=aspects,
                         description="detach_nic")

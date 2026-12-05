@@ -12,6 +12,7 @@ __credits__ = []
 
 
 from typing import List, Optional
+from xml.etree import ElementTree
 
 from ccai.interop.libvirt.aspectslibvirt import (
     AspectsNative, DEFAULT_LIBVIRT_ASPECTS
@@ -70,15 +71,31 @@ class NetworksGroup:
         rtnval = parse_key_value_block(output)
         return rtnval
 
-    def _network_record(self, *, name: str, fields: dict) -> LibvirtNetwork:
+    def _network_record(self, *, name: str, fields: dict,
+                        aspects: AspectsNative) -> LibvirtNetwork:
         """
-            Build a :class:`LibvirtNetwork` from ``net-info`` fields.
+            Build a :class:`LibvirtNetwork` from ``net-info`` fields and the
+            forward mode read from ``net-dumpxml``: ``forward@mode``,
+            ``nat`` for a ``<forward>`` without a mode (the libvirt
+            default), ``none`` for an isolated network without
+            ``<forward>``, and ``""`` when the document is unavailable.
 
             :param name: The network name.
             :param fields: The parsed ``net-info`` field dict.
+            :param aspects: The :class:`AspectsNative` carrier.
 
             :returns: A :class:`LibvirtNetwork` record.
         """
+        forward_mode = ""
+        xml_output = self._connection_manager.probe(
+            args=["net-dumpxml", name], aspects=aspects)
+        if xml_output is not None:
+            root = ElementTree.fromstring(xml_output)
+            forward = root.find("forward")
+            if forward is None:
+                forward_mode = "none"
+            else:
+                forward_mode = forward.get("mode", "nat")
         bridge = fields.get("Bridge", "").strip()
         if len(bridge) == 0:
             bridge = None
@@ -86,7 +103,7 @@ class NetworksGroup:
                                 uuid=fields.get("UUID", ""),
                                 active=parse_yes_no(
                                     fields.get("Active", "no")),
-                                forward_mode="",
+                                forward_mode=forward_mode,
                                 bridge=bridge)
         return rtnval
 
@@ -112,7 +129,8 @@ class NetworksGroup:
                 if fields is None:
                     continue
                 records.append(self._network_record(name=name,
-                                                    fields=fields))
+                                                    fields=fields,
+                                                    aspects=aspects))
             return records
 
         rtnval = run_with_retry(operation=_operation, aspects=aspects,
@@ -140,7 +158,8 @@ class NetworksGroup:
             existing = self._find_info(name=spec.name, aspects=aspects)
             if existing is not None:
                 result = self._network_record(name=spec.name,
-                                              fields=existing)
+                                              fields=existing,
+                                              aspects=aspects)
                 return result
             manager.run(args=["net-define", "/dev/stdin"],
                         stdin=xml_document, aspects=aspects,
@@ -148,7 +167,8 @@ class NetworksGroup:
             fields = self._find_info(name=spec.name, aspects=aspects)
             if fields is None:
                 fields = {}
-            result = self._network_record(name=spec.name, fields=fields)
+            result = self._network_record(name=spec.name, fields=fields,
+                                          aspects=aspects)
             return result
 
         rtnval = run_with_retry(operation=_operation, aspects=aspects,

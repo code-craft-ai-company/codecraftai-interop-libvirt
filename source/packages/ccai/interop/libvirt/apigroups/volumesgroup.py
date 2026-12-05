@@ -23,7 +23,8 @@ from ccai.interop.libvirt.connection.libvirtconnectionmanager import (
     LibvirtConnectionManager
 )
 from ccai.interop.libvirt.connection.virshparsers import (
-    parse_key_value_block, parse_memory_kib, parse_volume_table
+    parse_key_value_block, parse_memory_kib, parse_volume_table,
+    parse_xml_path_attribute
 )
 from ccai.interop.libvirt.exceptions.libvirtoperationerror import (
     LibvirtOperationError
@@ -111,13 +112,23 @@ class VolumesGroup:
         path_output = self._connection_manager.probe(
             args=["vol-path", "--pool", pool_name, name], aspects=aspects)
         path = path_output.strip() if path_output is not None else ""
+        # vol-info does not report the format; read target/format@type
+        # from the volume XML ("" when the document is unavailable).
+        volume_format = ""
+        xml_output = self._connection_manager.probe(
+            args=["vol-dumpxml", "--pool", pool_name, name], aspects=aspects)
+        if xml_output is not None:
+            parsed_format = parse_xml_path_attribute(
+                xml_output, path="target/format", attribute="type")
+            if parsed_format is not None:
+                volume_format = parsed_format
         rtnval = LibvirtVolume(
             name=name,
             pool_name=pool_name,
             path=path,
             capacity_bytes=parse_memory_kib(fields.get("Capacity", "0")),
             allocation_bytes=parse_memory_kib(fields.get("Allocation", "0")),
-            volume_format="qcow2",
+            volume_format=volume_format,
         )
         return rtnval
 
