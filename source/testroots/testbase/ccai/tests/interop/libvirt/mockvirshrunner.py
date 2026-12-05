@@ -279,6 +279,11 @@ class MockVirshRunner:
         rtnval = self._set_domain_state(args[0], "running")
         return rtnval
 
+    def _cmd_dompmwakeup(self, args: List[str],
+                         stdin: Optional[str]) -> RunResult:
+        rtnval = self._set_domain_state(args[0], "running")
+        return rtnval
+
     def _cmd_undefine(self, args: List[str],
                       stdin: Optional[str]) -> RunResult:
         name = args[0] if len(args) > 0 else ""
@@ -348,6 +353,20 @@ class MockVirshRunner:
             "",
         ]
         rtnval = self._ok("\n".join(lines))
+        return rtnval
+
+    def _cmd_net_dumpxml(self, args: List[str],
+                         stdin: Optional[str]) -> RunResult:
+        name = args[0] if len(args) > 0 else ""
+        record = self.networks.get(name)
+        if record is None:
+            rtnval = self._fail("failed to get network '{}'".format(name))
+            return rtnval
+        document = record.get("xml", "")
+        if "<network" not in document:
+            document = "<network>\n  <name>{}</name>\n</network>\n".format(
+                name)
+        rtnval = self._ok(document)
         return rtnval
 
     def _cmd_net_define(self, args: List[str],
@@ -421,6 +440,21 @@ class MockVirshRunner:
             "",
         ]
         rtnval = self._ok("\n".join(lines))
+        return rtnval
+
+    def _cmd_pool_dumpxml(self, args: List[str],
+                          stdin: Optional[str]) -> RunResult:
+        positional = [a for a in args if not a.startswith("--")]
+        name = positional[0] if len(positional) > 0 else ""
+        record = self.pools.get(name)
+        if record is None:
+            rtnval = self._fail("failed to get pool '{}'".format(name))
+            return rtnval
+        document = record.get("xml", "")
+        if "<pool" not in document:
+            document = ("<pool type='{}'>\n  <name>{}</name>\n"
+                        "</pool>\n").format(record.get("type", "dir"), name)
+        rtnval = self._ok(document)
         return rtnval
 
     def _cmd_pool_define(self, args: List[str],
@@ -514,6 +548,35 @@ class MockVirshRunner:
         rtnval = self._ok("\n".join(lines))
         return rtnval
 
+    def _cmd_vol_dumpxml(self, args: List[str],
+                         stdin: Optional[str]) -> RunResult:
+        # virsh vol-info does not print the format; vol-dumpxml carries it
+        # in target/format@type.
+        pool = self._pool_for_args(args)
+        if pool is None:
+            rtnval = self._fail("pool not found")
+            return rtnval
+        positional = [a for a in args if not a.startswith("--")]
+        name = positional[-1] if len(positional) > 0 else ""
+        record = pool["volumes"].get(name)
+        if record is None:
+            rtnval = self._fail("failed to get vol '{}'".format(name))
+            return rtnval
+        lines = [
+            "<volume type='file'>",
+            "  <name>{}</name>".format(name),
+            "  <capacity unit='bytes'>{}</capacity>".format(
+                record["capacity"]),
+            "  <target>",
+            "    <path>{}</path>".format(record["path"]),
+            "    <format type='{}'/>".format(record.get("format", "raw")),
+            "  </target>",
+            "</volume>",
+            "",
+        ]
+        rtnval = self._ok("\n".join(lines))
+        return rtnval
+
     def _cmd_vol_path(self, args: List[str],
                       stdin: Optional[str]) -> RunResult:
         pool = self._pool_for_args(args)
@@ -543,10 +606,13 @@ class MockVirshRunner:
         capacity_match = re.search(
             r"<capacity[^>]*>(\d+)</capacity>", xml_text)
         capacity = int(capacity_match.group(1)) if capacity_match else 0
+        format_match = re.search(r"<format\s+type=['\"]([^'\"]+)['\"]",
+                                 xml_text)
         pool["volumes"][name] = {
             "path": "/var/lib/libvirt/images/{}".format(name),
             "capacity": capacity,
             "allocation": 0,
+            "format": format_match.group(1) if format_match else "raw",
         }
         rtnval = self._ok()
         return rtnval

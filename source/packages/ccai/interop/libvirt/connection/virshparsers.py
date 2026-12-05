@@ -21,6 +21,7 @@ __credits__ = []
 import re
 
 from typing import Dict, List, Optional
+from xml.etree import ElementTree
 
 
 # Maps the state strings printed by virsh (``domstate`` and the ``State:``
@@ -190,6 +191,34 @@ def parse_xml_attribute(xml_text: str, *, element: str,
         rtnval = None
         return rtnval
     rtnval = match.group(1)
+    return rtnval
+
+
+def parse_xml_path_attribute(xml_text: str, *, path: str,
+                             attribute: str) -> Optional[str]:
+    """
+        Parse an XML document and return an attribute of the first element
+        matching an ElementTree path (``"."`` is the document element).
+
+        Unlike a substring or regex match this only looks at the element the
+        path names, e.g. ``target/format`` of a volume, not a ``<format>``
+        element anywhere in the document.
+
+        :param xml_text: The XML text (e.g. ``vol-dumpxml`` output).
+        :param path: The ElementTree path relative to the document element,
+            e.g. ``"target/format"``, ``"forward"`` or ``"."``.
+        :param attribute: The attribute name, e.g. ``"type"``.
+
+        :returns: The attribute value, or ``None`` when the element or the
+            attribute is absent.
+        :raises: ElementTree.ParseError when the text is not well-formed XML.
+    """
+    root = ElementTree.fromstring(xml_text)
+    node = root.find(path)
+    if node is None:
+        rtnval = None
+        return rtnval
+    rtnval = node.get(attribute)
     return rtnval
 
 

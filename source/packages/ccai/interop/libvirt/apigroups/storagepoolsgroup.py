@@ -21,7 +21,8 @@ from ccai.interop.libvirt.connection.libvirtconnectionmanager import (
     LibvirtConnectionManager
 )
 from ccai.interop.libvirt.connection.virshparsers import (
-    parse_key_value_block, parse_memory_kib, parse_name_lines
+    parse_key_value_block, parse_memory_kib, parse_name_lines,
+    parse_xml_path_attribute
 )
 from ccai.interop.libvirt.model.libvirtstoragepool import (
     LibvirtStoragePool
@@ -73,20 +74,32 @@ class StoragePoolsGroup:
         rtnval = parse_key_value_block(output)
         return rtnval
 
-    def _pool_record(self, *, name: str, fields: dict) -> LibvirtStoragePool:
+    def _pool_record(self, *, name: str, fields: dict,
+                     aspects: AspectsNative) -> LibvirtStoragePool:
         """
-            Build a :class:`LibvirtStoragePool` from ``pool-info`` fields.
+            Build a :class:`LibvirtStoragePool` from ``pool-info`` fields
+            and the pool type read from ``pool-dumpxml`` (``pool@type``;
+            ``""`` when the document is unavailable).
 
             :param name: The pool name.
             :param fields: The parsed ``pool-info`` field dict.
+            :param aspects: The :class:`AspectsNative` carrier.
 
             :returns: A :class:`LibvirtStoragePool` record.
         """
+        pool_type = ""
+        xml_output = self._connection_manager.probe(
+            args=["pool-dumpxml", name], aspects=aspects)
+        if xml_output is not None:
+            parsed_type = parse_xml_path_attribute(xml_output, path=".",
+                                                   attribute="type")
+            if parsed_type is not None:
+                pool_type = parsed_type
         state = fields.get("State", "").strip().lower()
         rtnval = LibvirtStoragePool(
             name=name,
             uuid=fields.get("UUID", ""),
-            pool_type="dir",
+            pool_type=pool_type,
             active=state == "running",
             capacity_bytes=parse_memory_kib(fields.get("Capacity", "0")),
             available_bytes=parse_memory_kib(fields.get("Available", "0")),
@@ -114,7 +127,8 @@ class StoragePoolsGroup:
                 fields = self._find_info(name=name, aspects=aspects)
                 if fields is None:
                     continue
-                records.append(self._pool_record(name=name, fields=fields))
+                records.append(self._pool_record(name=name, fields=fields,
+                                                 aspects=aspects))
             return records
 
         rtnval = run_with_retry(operation=_operation, aspects=aspects,
@@ -141,7 +155,8 @@ class StoragePoolsGroup:
         def _operation() -> LibvirtStoragePool:
             existing = self._find_info(name=spec.name, aspects=aspects)
             if existing is not None:
-                result = self._pool_record(name=spec.name, fields=existing)
+                result = self._pool_record(name=spec.name, fields=existing,
+                                           aspects=aspects)
                 return result
             manager.run(args=["pool-define", "/dev/stdin"],
                         stdin=xml_document, aspects=aspects,
@@ -149,7 +164,8 @@ class StoragePoolsGroup:
             fields = self._find_info(name=spec.name, aspects=aspects)
             if fields is None:
                 fields = {}
-            result = self._pool_record(name=spec.name, fields=fields)
+            result = self._pool_record(name=spec.name, fields=fields,
+                                       aspects=aspects)
             return result
 
         rtnval = run_with_retry(operation=_operation, aspects=aspects,

@@ -35,6 +35,12 @@ class LibvirtDomainSpec:
         :param machine: The guest machine type.
         :param metadata_xml: Optional pre-rendered ``<metadata>`` inner
             XML to embed verbatim (already trusted / escaped).
+        :param acpi: Whether to enable the ACPI feature
+            (``<features><acpi/></features>``).  Defaults to on: without it
+            libvirt starts QEMU with ACPI off and a graceful
+            ``virsh shutdown`` (ACPI power button) is ignored by the guest.
+            Some architectures (e.g. aarch64) only accept ACPI with UEFI
+            firmware; set ``False`` there.
     """
     name: str
     memory_kib: int = 1048576
@@ -46,3 +52,4 @@ class LibvirtDomainSpec:
     arch: str = "x86_64"
     machine: str = "pc"
     metadata_xml: Optional[str] = None
+    acpi: bool = True
