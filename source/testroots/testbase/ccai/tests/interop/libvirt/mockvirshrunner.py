@@ -19,6 +19,7 @@ __copyright__ = "Copyright 2026, Code Craft AI LLC"
 __credits__ = []
 
 
+import base64
 import re
 import uuid
 
@@ -66,10 +67,18 @@ class MockVirshRunner:
         self.pools: Dict[str, dict] = {}
         self.snapshots: Dict[str, Dict[str, dict]] = {}
         self.calls: List[List[str]] = []
+        # stdin text of each call, parallel to ``calls``.
+        self.stdins: List[Optional[str]] = []
+        # Files on the emulated virsh host (path -> bytes), used by the
+        # upload_volume staging helpers (mktemp / sh base64 -d / wc / rm).
+        self.host_files: Dict[str, bytes] = {}
+        self._mktemp_counter: int = 0
         # Failure injection: when set, every invocation fails as a
         # connection failure.  fail_next_n fails only the next N calls.
         self.fail_connect: bool = False
         self.fail_next_n: int = 0
+        # Failure injection by command: sub-command / helper name -> stderr.
+        self.fail_commands: Dict[str, str] = {}
         return
 
     def run(self, args: List[str], *, elevated: bool = False,
@@ -89,6 +98,7 @@ class MockVirshRunner:
             :returns: A :class:`RunResult`.
         """
         self.calls.append(list(args))
+        self.stdins.append(stdin)
 
         if self.fail_connect is True or self.fail_next_n > 0:
             if self.fail_next_n > 0:
@@ -106,6 +116,10 @@ class MockVirshRunner:
 
         if len(work) == 0:
             rtnval = self._fail("missing sub-command")
+            return rtnval
+
+        if work[0] in self.fail_commands:
+            rtnval = self._fail(self.fail_commands[work[0]])
             return rtnval
 
         handler_name = "_cmd_" + work[0].replace("-", "_")
@@ -649,6 +663,77 @@ class MockVirshRunner:
             rtnval = self._fail("vol not found")
             return rtnval
         record["capacity"] = capacity
+        rtnval = self._ok()
+        return rtnval
+
+    def _cmd_vol_upload(self, args: List[str],
+                        stdin: Optional[str]) -> RunResult:
+        # virsh vol-upload --pool P VOL FILE: FILE is read on the host
+        # where virsh runs and written from offset 0 of the volume.
+        pool = self._pool_for_args(args)
+        if pool is None:
+            rtnval = self._fail("pool not found")
+            return rtnval
+        positional = [a for a in args if not a.startswith("--")]
+        if "--pool" in args:
+            positional.remove(args[args.index("--pool") + 1])
+        if len(positional) != 2:
+            rtnval = self._fail("vol-upload needs a volume and a file")
+            return rtnval
+        name, path = positional
+        record = pool["volumes"].get(name)
+        if record is None:
+            rtnval = self._fail("failed to get vol '{}'".format(name))
+            return rtnval
+        if path not in self.host_files:
+            rtnval = self._fail("cannot open file '{}'".format(path))
+            return rtnval
+        data = self.host_files[path]
+        current = bytearray(record.get("content", b""))
+        if len(current) < len(data):
+            current.extend(b"\0" * (len(data) - len(current)))
+        current[0:len(data)] = data
+        record["content"] = bytes(current)
+        record["allocation"] = len(current)
+        rtnval = self._ok()
+        return rtnval
+
+    # ------------------------------------- host helpers (upload staging)
+
+    def _cmd_mktemp(self, args: List[str],
+                    stdin: Optional[str]) -> RunResult:
+        self._mktemp_counter = self._mktemp_counter + 1
+        template = args[-1] if len(args) > 0 else "tmp.XXXXXXXXXX"
+        path = "/tmp/" + template.replace(
+            "XXXXXXXXXX", "{:010d}".format(self._mktemp_counter))
+        self.host_files[path] = b""
+        rtnval = self._ok(path + "\n")
+        return rtnval
+
+    def _cmd_sh(self, args: List[str], stdin: Optional[str]) -> RunResult:
+        # Only the staging script upload_volume uses is emulated.
+        if len(args) != 4 or args[0] != "-c" or \
+                args[1] != 'base64 -d >> "$1"':
+            rtnval = self._fail("unsupported sh script")
+            return rtnval
+        path = args[3]
+        decoded = base64.b64decode((stdin or "").strip(), validate=True)
+        self.host_files[path] = self.host_files.get(path, b"") + decoded
+        rtnval = self._ok()
+        return rtnval
+
+    def _cmd_wc(self, args: List[str], stdin: Optional[str]) -> RunResult:
+        path = args[-1]
+        if path not in self.host_files:
+            rtnval = self._fail("wc: {}: No such file".format(path))
+            return rtnval
+        rtnval = self._ok("{} {}\n".format(len(self.host_files[path]),
+                                           path))
+        return rtnval
+
+    def _cmd_rm(self, args: List[str], stdin: Optional[str]) -> RunResult:
+        for path in [a for a in args if not a.startswith("-")]:
+            self.host_files.pop(path, None)
         rtnval = self._ok()
         return rtnval
 

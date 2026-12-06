@@ -83,6 +83,11 @@ source/packages/ccai/interop/libvirt/
 - `codecraftai-provisioning/specs/venue-libvirt/`
 - Cross-cutting usability commitment §8.1: one transport per package — this is the
   canonical native-binding example.
+  Documented exception (D47): `VolumesGroup.upload_volume` stages bytes on the
+  virsh host with `mktemp`, `sh` plus `base64 -d`, `wc -c` and `rm -f` (through
+  the dispatcher) before `virsh vol-upload`, because the `ICommandRunner` stdin
+  contract is text only. Remove it when `ICommandRunner` gains a bytes/stdin
+  channel.
 
 ---
 

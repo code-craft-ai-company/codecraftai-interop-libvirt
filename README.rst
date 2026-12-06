@@ -13,7 +13,7 @@ Highlights
 ==========
 
 - ``LibvirtClient`` — the venue client speaking libvirt-native RPC; connection lifecycle plus host capability and node-info queries.
-- Network and storage management — NAT/bridged/isolated networks, storage pools, and volumes.
+- Network and storage management — NAT/bridged/isolated networks, storage pools, and volumes, including ``volumes.upload_volume(pool_name=, name=, content=)`` to write bytes (a seed ISO, say) into a volume, creating a raw volume of that size when it is missing. The content is staged base64-chunked inside the commands the runner executes. With a remote SSH runner the chunks can briefly appear in the hypervisor host's process list, and a NoCloud seed may hold secrets. Running ``virsh`` through a local runner with a ``qemu+ssh://`` URI keeps them off the hypervisor host. A later foundations change (a bytes/stdin channel on ``ICommandRunner``) will move the content to stdin.
 - Domain lifecycle — define/create/start/shutdown/destroy/undefine, domain XML templating with safe parameterisation, and disk/NIC attach-detach.
 - Snapshots — snapshot management. (The libvirt operations exposed here are synchronous via the native binding; no asynchronous task-handle surface is provided.)
 - Aspects-driven transport — authentication uses the libvirt connection URI plus an ``ILibvirtAuthCallback``; every behaviour-bearing call accepts ``aspects: AspectsNative = DEFAULT_LIBVIRT_ASPECTS`` (a libvirt-flavoured ``Aspects`` object, not ``AspectsRest``).

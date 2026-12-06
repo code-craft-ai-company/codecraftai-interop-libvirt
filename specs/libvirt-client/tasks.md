@@ -22,6 +22,7 @@
 - [x] 9. Implement `NetworksGroup.list / define / start / stop / undefine` with idempotency.
 - [x] 10. Implement `StoragePoolsGroup.list / define / start / stop / undefine` with idempotency.
 - [x] 11. Implement `VolumesGroup.create / list / delete / resize` with idempotent delete.
+- [x] 11a. Implement `VolumesGroup.upload_volume` (vol-upload of bytes, creating a raw volume when missing; W10, MYT-084).
 - [x] 12. Implement `DomainsGroup.define / create / shutdown / destroy / reboot / suspend / resume / undefine / get_info / list` with idempotency.
 - [x] 13. Implement disk/NIC attach-detach on `DomainsGroup` with idempotent semantics.
 - [x] 14. Implement `SnapshotsGroup.create / list / revert / delete` with idempotent delete.

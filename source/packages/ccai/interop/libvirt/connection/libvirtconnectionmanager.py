@@ -139,6 +139,53 @@ class LibvirtConnectionManager:
                                         timeout=aspects.connection_timeout)
         return rtnval
 
+    def run_host(self, *, args: List[str], description: str,
+                 stdin: Optional[str] = None,
+                 aspects: AspectsNative = DEFAULT_LIBVIRT_ASPECTS) -> str:
+        """
+            Run a host helper command (NOT ``virsh``) on the host where
+            ``virsh`` runs, raising on failure.  Used only to stage binary
+            payloads for ``virsh vol-upload``.
+
+            :param args: The helper command and its arguments.
+            :param description: A human-readable operation description used
+                in error messages.
+            :param stdin: Optional text fed to the command's stdin; never
+                included in an error message.
+            :param aspects: The :class:`AspectsNative` carrier; its
+                ``connection_timeout`` bounds the command execution.
+
+            :returns: The captured stdout text.
+
+            :raises: :class:`LibvirtConnectionError`,
+                :class:`LibvirtOperationError`
+        """
+        self._require_open()
+        rtnval = self._dispatcher.run_host_checked(
+            args=args, stdin=stdin, timeout=aspects.connection_timeout,
+            description=description
+        )
+        return rtnval
+
+    def try_host(self, *, args: List[str],
+                 aspects: AspectsNative = DEFAULT_LIBVIRT_ASPECTS) -> bool:
+        """
+            Run a host helper command, reporting success instead of
+            raising on a non-zero exit or a timeout.  Used for best-effort
+            cleanup inside a ``finally`` block.
+
+            :param args: The helper command and its arguments.
+            :param aspects: The :class:`AspectsNative` carrier; its
+                ``connection_timeout`` bounds the command execution.
+
+            :returns: ``True`` when the command exited 0.
+        """
+        self._require_open()
+        result = self._dispatcher.dispatch_host(
+            args=args, timeout=aspects.connection_timeout)
+        rtnval = result.timed_out is False and result.exit_code == 0
+        return rtnval
+
     def close(self, *,
               aspects: AspectsNative = DEFAULT_LIBVIRT_ASPECTS) -> None:
         """

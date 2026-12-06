@@ -91,6 +91,7 @@ When checking out the code for this repository in order to test changes, agents 
 
 - This package uses native `libvirt-python` bindings — **not** `RestClientBase`. This is intentional and is the canonical native-only example in the suite.
 - One transport per package: this package SHALL NOT make HTTP/REST calls and SHALL NOT invoke external CLIs as a substitute for the libvirt bindings.
+  - Documented exception (D47): `VolumesGroup.upload_volume` stages its bytes on the virsh host with `mktemp`, `sh -c 'base64 -d >> "$1"'`, `wc -c` and `rm -f`, run through the same dispatcher and runner, before `virsh vol-upload`. The reason is that the `ICommandRunner` stdin contract is text only, so bytes cannot reach `vol-upload` directly. No other helper commands are allowed. When a later foundations change adds a bytes/stdin channel to `ICommandRunner`, the content moves to stdin and this exception goes away.
 - Every public method takes `aspects: AspectsNative = DEFAULT_LIBVIRT_ASPECTS` as a named-only parameter.
 - Domain XML is composed via a safe templating helper that rejects untrusted markup and validates well-formedness before submission.
 

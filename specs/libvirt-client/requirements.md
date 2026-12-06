@@ -78,6 +78,15 @@ URI and (optionally) an `ILibvirtAuthCallback`.
    `list_volumes(pool_name, aspects)`, `delete_volume(pool_name, name, aspects)`,
    or `resize_volume(pool_name, name, capacity_bytes, aspects)` THE SYSTEM
    SHALL operate on the named pool with idempotent delete.
+4. WHEN the caller invokes `upload_volume(pool_name, name, content, aspects)`
+   THE SYSTEM SHALL write `content` (bytes) into the volume with
+   `virsh vol-upload`, first creating a `raw` volume of `len(content)`
+   bytes when it does not exist. An existing volume SHALL receive the
+   content only when it is raw (or reports no format) and at least
+   `len(content)` bytes; otherwise THE SYSTEM SHALL raise
+   `LibvirtOperationError` without writing. The content SHALL be staged
+   in a private temporary file on the virsh host, removed afterwards,
+   and SHALL NOT appear in argv, logs or exception messages.
 
 ### Requirement 5: Manage Domains (Virtual Machines)
 
