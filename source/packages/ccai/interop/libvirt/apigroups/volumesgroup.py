@@ -11,7 +11,9 @@ __copyright__ = "Copyright 2026, Code Craft AI LLC"
 __credits__ = []
 
 
+import base64
 import os
+import posixpath
 
 from typing import List, Optional
 
@@ -38,11 +40,28 @@ from ccai.interop.libvirt.xml.storagepoolxmlcomposer import (
 )
 
 
+# upload_volume stages its payload on the virsh host in base64 chunks of this
+# many raw bytes.  The ICommandRunner stdin contract is text, and an SSH
+# runner may carry stdin inside the remote command line (base64 again), so
+# each chunk is kept well below Linux's 128 KiB per-argument limit.
+UPLOAD_CHUNK_BYTES = 32 * 1024
+
+# The volume formats upload_volume will write raw bytes into.  An empty
+# format is what pools without a format concept (logical, disk) report.
+UPLOAD_RAW_FORMATS = ("", "raw", "iso")
+
+# mktemp template for the staged payload.  mktemp creates the file 0600
+# with a random name, in $TMPDIR or /tmp on the virsh host.
+UPLOAD_STAGING_TEMPLATE = "ccai-libvirt-upload.XXXXXXXXXX"
+
+
 class VolumesGroup:
     """
         Storage-volume operations for :class:`LibvirtClient`.
 
         ``create_volume`` and ``delete_volume`` are idempotent.
+        ``upload_volume`` writes bytes into a volume, creating a raw volume
+        of the right capacity when it does not exist.
     """
 
     def __init__(self, *,
@@ -236,6 +255,234 @@ class VolumesGroup:
 
         run_with_retry(operation=_operation, aspects=aspects,
                        description="delete_volume")
+        return
+
+    def upload_volume(self, *, pool_name: str, name: str, content: bytes,
+                      aspects: AspectsNative = DEFAULT_LIBVIRT_ASPECTS
+                      ) -> LibvirtVolume:
+        """
+            Upload bytes into a storage volume (``virsh vol-upload``,
+            virStorageVolUpload semantics), creating the volume first when
+            it does not exist.
+
+            * Volume absent: a ``raw`` volume of ``len(content)`` bytes is
+              created, then the content is uploaded.
+            * Volume present: the content is written over the start of the
+              existing volume.  This is deliberate: the libvirt venue
+              creates the seed volume with ``create_volume`` and then
+              uploads into it (MYT-084).  The existing volume must be
+              ``raw`` (or report no format) and at least ``len(content)``
+              bytes, otherwise :class:`LibvirtOperationError` is raised
+              and nothing is written.  Bytes past ``len(content)`` are left
+              as they were; an ISO 9660 image is unaffected by them.
+
+            Transport: ``virsh`` runs through the injected command runner,
+            whose stdin is text.  The bytes are therefore sent base64
+            encoded, in :data:`UPLOAD_CHUNK_BYTES` chunks, and decoded into
+            a private ``mktemp`` file (mode 0600, random name) on the host
+            where ``virsh`` runs.  ``virsh vol-upload`` streams that file
+            to libvirt, and the file is removed in a ``finally`` block.  The
+            content never appears in argv, a log line or an exception
+            message.  The host needs a POSIX shell, ``mktemp``, ``base64``,
+            ``wc`` and ``rm``, which every libvirt host has.  The method is
+            meant for small payloads such as seed images: each chunk is one
+            runner call.  These helpers are a documented exception to the
+            virsh-only transport rule (D47).
+
+            Exposure: the content travels inside the commands the runner
+            executes.  A remote SSH runner may carry stdin inside the remote
+            command line, so chunks can briefly appear in the virsh host's
+            process list, and a NoCloud seed may hold secrets (SSH keys, VPN
+            auth keys).  Running ``virsh`` through a local runner with a
+            ``qemu+ssh://`` URI keeps the chunks off the hypervisor host; the
+            bytes then reach it over the libvirt stream.  A later
+            foundations change (a bytes/stdin channel on
+            :class:`ICommandRunner`) will move the content to stdin.
+
+            Each command is bounded by ``aspects.connection_timeout``; the
+            whole operation (create, stage, upload, clean up) is retried on
+            :class:`LibvirtConnectionError` within ``aspects.max_attempts``.
+
+            :param pool_name: The pool name.
+            :param name: The volume name.
+            :param content: The bytes to upload; must not be empty.
+            :param aspects: The :class:`AspectsNative` carrier.
+
+            :returns: The :class:`LibvirtVolume` record of the volume.
+
+            :raises: :class:`TypeError` when ``content`` is not bytes;
+                :class:`ValueError` when it is empty;
+                :class:`LibvirtOperationError` when the pool is missing,
+                the existing volume is too small or not raw, the staged
+                size does not match, the upload fails, or the staged file
+                could not be removed after a successful upload;
+                :class:`LibvirtConnectionError` when the host could not be
+                reached.
+        """
+        if not isinstance(content, (bytes, bytearray, memoryview)):
+            err_msg_lines = ["upload_volume content must be bytes."]
+            err_msg_lines.append("TYPE: {}".format(type(content).__name__))
+            err_msg = os.linesep.join(err_msg_lines)
+            raise TypeError(err_msg)
+        payload = bytes(content)
+        if len(payload) == 0:
+            err_msg_lines = ["upload_volume content must not be empty."]
+            err_msg_lines.append("POOL: {}".format(pool_name))
+            err_msg_lines.append("VOLUME: {}".format(name))
+            err_msg = os.linesep.join(err_msg_lines)
+            raise ValueError(err_msg)
+
+        manager = self._connection_manager
+        content_bytes = len(payload)
+        volume_spec = LibvirtVolumeSpec(name=name,
+                                        capacity_bytes=content_bytes,
+                                        volume_format="raw")
+        xml_document = self._composer.compose_volume(spec=volume_spec)
+
+        def _operation() -> LibvirtVolume:
+            self._require_pool(pool_name=pool_name, aspects=aspects)
+            existing = self._find_volume_fields(
+                pool_name=pool_name, name=name, aspects=aspects)
+            if existing is None:
+                manager.run(args=["vol-create", pool_name, "/dev/stdin"],
+                            stdin=xml_document, aspects=aspects,
+                            description="upload_volume")
+            else:
+                self._check_upload_target(
+                    pool_name=pool_name, name=name, fields=existing,
+                    content_bytes=content_bytes, aspects=aspects)
+
+            self._stage_and_upload(pool_name=pool_name, name=name,
+                                   payload=payload, aspects=aspects)
+
+            fields = self._find_volume_fields(
+                pool_name=pool_name, name=name, aspects=aspects)
+            if fields is None:
+                fields = {}
+            result = self._volume_record(
+                pool_name=pool_name, name=name, fields=fields,
+                aspects=aspects)
+            return result
+
+        rtnval = run_with_retry(operation=_operation, aspects=aspects,
+                                description="upload_volume")
+        return rtnval
+
+    def _check_upload_target(self, *, pool_name: str, name: str,
+                             fields: dict, content_bytes: int,
+                             aspects: AspectsNative) -> None:
+        """
+            Verify an existing volume can take an upload of
+            ``content_bytes`` raw bytes.
+
+            :param pool_name: The owning pool name.
+            :param name: The volume name.
+            :param fields: The volume's parsed ``vol-info`` fields.
+            :param content_bytes: The payload size in bytes.
+            :param aspects: The :class:`AspectsNative` carrier.
+
+            :raises: :class:`LibvirtOperationError` when the volume is not
+                raw or is smaller than the payload.
+        """
+        record = self._volume_record(pool_name=pool_name, name=name,
+                                     fields=fields, aspects=aspects)
+        if record.volume_format not in UPLOAD_RAW_FORMATS:
+            err_msg_lines = ["The existing volume is not a raw volume; "
+                             "upload_volume will not write raw bytes into "
+                             "it."]
+            err_msg_lines.append("POOL: {}".format(pool_name))
+            err_msg_lines.append("VOLUME: {}".format(name))
+            err_msg_lines.append("FORMAT: {}".format(record.volume_format))
+            err_msg = os.linesep.join(err_msg_lines)
+            raise LibvirtOperationError(err_msg)
+        if record.capacity_bytes < content_bytes:
+            err_msg_lines = ["The existing volume is smaller than the "
+                             "content to upload."]
+            err_msg_lines.append("POOL: {}".format(pool_name))
+            err_msg_lines.append("VOLUME: {}".format(name))
+            err_msg_lines.append("CAPACITY-BYTES: {}".format(
+                record.capacity_bytes))
+            err_msg_lines.append("CONTENT-BYTES: {}".format(content_bytes))
+            err_msg_lines.append("Delete or resize the volume first.")
+            err_msg = os.linesep.join(err_msg_lines)
+            raise LibvirtOperationError(err_msg)
+        return
+
+    def _stage_and_upload(self, *, pool_name: str, name: str,
+                          payload: bytes, aspects: AspectsNative) -> None:
+        """
+            Stage ``payload`` in a private temporary file on the virsh host,
+            ``vol-upload`` it, and remove the file.
+
+            :param pool_name: The owning pool name.
+            :param name: The volume name.
+            :param payload: The bytes to upload.
+            :param aspects: The :class:`AspectsNative` carrier.
+
+            :raises: :class:`LibvirtOperationError`,
+                :class:`LibvirtConnectionError`
+        """
+        manager = self._connection_manager
+        staged_output = manager.run_host(
+            args=["mktemp", "-t", UPLOAD_STAGING_TEMPLATE],
+            aspects=aspects, description="upload_volume (stage)")
+        staged_path = staged_output.strip()
+        if posixpath.isabs(staged_path) is False or \
+                len(staged_path.splitlines()) != 1:
+            err_msg_lines = ["mktemp on the virsh host did not return an "
+                             "absolute path."]
+            err_msg_lines.append("OUTPUT: {!r}".format(staged_path[:200]))
+            err_msg = os.linesep.join(err_msg_lines)
+            raise LibvirtOperationError(err_msg)
+
+        uploaded = False
+        try:
+            offset = 0
+            while offset < len(payload):
+                chunk = payload[offset:offset + UPLOAD_CHUNK_BYTES]
+                encoded = base64.b64encode(chunk).decode("ascii")
+                manager.run_host(
+                    args=["sh", "-c", 'base64 -d >> "$1"', "sh",
+                          staged_path],
+                    stdin=encoded + "\n", aspects=aspects,
+                    description="upload_volume (stage)")
+                offset = offset + len(chunk)
+
+            size_output = manager.run_host(
+                args=["wc", "-c", staged_path], aspects=aspects,
+                description="upload_volume (verify)")
+            size_fields = size_output.split()
+            staged_bytes = -1
+            if len(size_fields) > 0 and size_fields[0].isdigit():
+                staged_bytes = int(size_fields[0])
+            if staged_bytes != len(payload):
+                err_msg_lines = ["The payload staged on the virsh host has "
+                                 "the wrong size."]
+                err_msg_lines.append("POOL: {}".format(pool_name))
+                err_msg_lines.append("VOLUME: {}".format(name))
+                err_msg_lines.append("EXPECTED-BYTES: {}".format(
+                    len(payload)))
+                err_msg_lines.append("STAGED-BYTES: {}".format(staged_bytes))
+                err_msg = os.linesep.join(err_msg_lines)
+                raise LibvirtOperationError(err_msg)
+
+            manager.run(args=["vol-upload", "--pool", pool_name, name,
+                              staged_path],
+                        aspects=aspects, description="upload_volume")
+            uploaded = True
+        finally:
+            removed = manager.try_host(args=["rm", "-f", staged_path],
+                                       aspects=aspects)
+
+        if uploaded is True and removed is False:
+            err_msg_lines = ["The volume was uploaded, but the staged copy "
+                             "of its content could not be removed from the "
+                             "virsh host."]
+            err_msg_lines.append("POOL: {}".format(pool_name))
+            err_msg_lines.append("VOLUME: {}".format(name))
+            err_msg_lines.append("STAGED-PATH: {}".format(staged_path))
+            err_msg = os.linesep.join(err_msg_lines)
+            raise LibvirtOperationError(err_msg)
         return
 
     def resize_volume(self, *, pool_name: str, name: str,

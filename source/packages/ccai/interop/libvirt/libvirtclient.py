@@ -46,7 +46,9 @@ class LibvirtClient:
         SSH-backed runner drives the daemon on a remote hypervisor host,
         so nothing libvirt-related needs to be installed where this
         client runs.  The "one transport per package" rule holds, with
-        ``virsh`` over the runner as the single transport.
+        ``virsh`` over the runner as the single transport (one documented
+        exception: ``volumes.upload_volume`` stages bytes with POSIX helper
+        commands, because runner stdin is text only).
 
         The API surface is split into six groups — host, networks,
         storage pools, volumes, domains, and snapshots — each reachable

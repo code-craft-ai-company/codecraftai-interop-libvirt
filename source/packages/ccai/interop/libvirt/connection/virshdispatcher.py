@@ -9,7 +9,10 @@
     command failures onto the package's exception types.  It is the ONLY
     place in the package that executes commands — the "one transport per
     package" rule holds, with ``virsh`` over an injected command runner as
-    the single transport.
+    the single transport.  Documented exception (D47): ``dispatch_host`` /
+    ``run_host_checked`` run the ``mktemp`` / ``sh`` + ``base64`` / ``wc`` /
+    ``rm`` helpers that ``VolumesGroup.upload_volume`` needs to stage bytes,
+    because the :class:`ICommandRunner` stdin contract is text only.
 
     .. moduleauthor:: Myron Walker <myron.walker@gmail.com>
 """
@@ -163,7 +166,75 @@ class VirshDispatcher:
                 every other failure.
         """
         result = self.dispatch(args=args, stdin=stdin, timeout=timeout)
+        rtnval = self._checked_stdout(result=result, args=args,
+                                      description=description)
+        return rtnval
 
+    def dispatch_host(self, *, args: List[str],
+                      stdin: Optional[str] = None,
+                      timeout: Optional[float] = None) -> RunResult:
+        """
+            Run a host helper command (NOT ``virsh``) through the same
+            runner, on the host where ``virsh`` runs, without raising on
+            failure.
+
+            The only use is staging a binary payload for ``virsh
+            vol-upload``: the :class:`ICommandRunner` stdin contract is
+            text, so bytes are sent base64-encoded and decoded into a
+            private temporary file next to ``virsh`` (see
+            :meth:`VolumesGroup.upload_volume`).  The argv is passed as
+            given — no ``virsh --connect`` prefix.
+
+            :param args: The helper command and its arguments.
+            :param stdin: Optional text fed to the command's stdin.
+            :param timeout: Optional command timeout in seconds.
+
+            :returns: The raw :class:`RunResult`.
+        """
+        rtnval = self._runner.run(list(args), stdin=stdin, timeout=timeout)
+        return rtnval
+
+    def run_host_checked(self, *, args: List[str],
+                         stdin: Optional[str] = None,
+                         timeout: Optional[float] = None,
+                         description: str) -> str:
+        """
+            Run a host helper command (see :meth:`dispatch_host`), raising
+            on failure exactly as :meth:`run_checked` does.
+
+            :param args: The helper command and its arguments.
+            :param stdin: Optional text fed to the command's stdin.  It is
+                never included in an error message.
+            :param timeout: Optional command timeout in seconds.
+            :param description: A human-readable operation description used
+                in error messages.
+
+            :returns: The captured stdout text.
+
+            :raises: :class:`LibvirtConnectionError` on a timeout or a
+                connection-class failure; :class:`LibvirtOperationError`
+                for every other failure.
+        """
+        result = self.dispatch_host(args=args, stdin=stdin, timeout=timeout)
+        rtnval = self._checked_stdout(result=result, args=args,
+                                      description=description)
+        return rtnval
+
+    def _checked_stdout(self, *, result: RunResult, args: List[str],
+                        description: str) -> str:
+        """
+            Map a failed :class:`RunResult` onto the package's exceptions.
+
+            :param result: The raw :class:`RunResult`.
+            :param args: The argv tail used for the error message (stdin
+                is never part of it).
+            :param description: A human-readable operation description.
+
+            :returns: The captured stdout text when the command succeeded.
+
+            :raises: :class:`LibvirtConnectionError`,
+                :class:`LibvirtOperationError`
+        """
         if result.timed_out is True:
             err_msg_lines = ["The virsh command timed out."]
             err_msg_lines.append("OPERATION: {}".format(description))
