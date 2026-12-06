@@ -23,9 +23,9 @@ import base64
 import re
 import uuid
 
-from typing import Callable, Dict, List, Optional
+from typing import Callable, Dict, List, Optional, Union
 
-from ccai.interfaces.icommandrunner import RunResult
+from ccai.interfaces.icommandrunner import RunResult, runner_capabilities
 
 
 _CONNECT_FAILURE_STDERR = "error: failed to connect to the hypervisor"
@@ -67,10 +67,12 @@ class MockVirshRunner:
         self.pools: Dict[str, dict] = {}
         self.snapshots: Dict[str, Dict[str, dict]] = {}
         self.calls: List[List[str]] = []
-        # stdin text of each call, parallel to ``calls``.
-        self.stdins: List[Optional[str]] = []
+        # stdin of each call, parallel to ``calls``.  Text, or bytes when a
+        # subclass declares binary_stdin capabilities.
+        self.stdins: List[Optional[Union[str, bytes]]] = []
         # Files on the emulated virsh host (path -> bytes), used by the
-        # upload_volume staging helpers (mktemp / sh base64 -d / wc / rm).
+        # upload_volume staging helpers (mktemp / sh cat or base64 -d / wc /
+        # rm).
         self.host_files: Dict[str, bytes] = {}
         self._mktemp_counter: int = 0
         # Failure injection: when set, every invocation fails as a
@@ -84,7 +86,7 @@ class MockVirshRunner:
     def run(self, args: List[str], *, elevated: bool = False,
             cwd: Optional[str] = None,
             env: Optional[Dict[str, str]] = None,
-            stdin: Optional[str] = None,
+            stdin: Optional[Union[str, bytes]] = None,
             timeout: Optional[float] = None,
             on_output: Optional[Callable[[str], None]] = None,
             on_error: Optional[Callable[[str], None]] = None,
@@ -92,13 +94,23 @@ class MockVirshRunner:
         """
             Emulate a ``virsh`` invocation.
 
+            The base mock declares no capabilities.  A subclass may set a
+            ``capabilities`` attribute (:class:`RunnerCapabilities`);
+            ``bytes`` stdin is rejected unless it declares ``binary_stdin``.
+
             :param args: The full argv (virsh --connect URI subcmd ...).
-            :param stdin: Optional stdin text (XML documents).
+            :param stdin: Optional stdin text (XML documents), or bytes.
 
             :returns: A :class:`RunResult`.
         """
         self.calls.append(list(args))
         self.stdins.append(stdin)
+
+        if isinstance(stdin, (bytes, bytearray)) and \
+                runner_capabilities(self).binary_stdin is False:
+            rtnval = self._fail("bytes stdin sent to a runner that does "
+                                "not declare binary_stdin")
+            return rtnval
 
         if self.fail_connect is True or self.fail_next_n > 0:
             if self.fail_next_n > 0:
@@ -710,15 +722,29 @@ class MockVirshRunner:
         rtnval = self._ok(path + "\n")
         return rtnval
 
-    def _cmd_sh(self, args: List[str], stdin: Optional[str]) -> RunResult:
-        # Only the staging script upload_volume uses is emulated.
-        if len(args) != 4 or args[0] != "-c" or \
-                args[1] != 'base64 -d >> "$1"':
+    def _cmd_sh(self, args: List[str],
+                stdin: Optional[Union[str, bytes]]) -> RunResult:
+        # Only the staging scripts upload_volume uses are emulated:
+        # 'base64 -d >> "$1"' (chunk), 'base64 -d > "$1"' and 'cat > "$1"'.
+        scripts = ('base64 -d >> "$1"', 'base64 -d > "$1"', 'cat > "$1"')
+        if len(args) != 4 or args[0] != "-c" or args[1] not in scripts:
             rtnval = self._fail("unsupported sh script")
             return rtnval
+        script = args[1]
         path = args[3]
-        decoded = base64.b64decode((stdin or "").strip(), validate=True)
-        self.host_files[path] = self.host_files.get(path, b"") + decoded
+        if script.startswith("cat"):
+            if isinstance(stdin, (bytes, bytearray)):
+                data = bytes(stdin)
+            else:
+                data = (stdin or "").encode("utf-8")
+        else:
+            if isinstance(stdin, (bytes, bytearray)):
+                stdin = bytes(stdin).decode("ascii")
+            data = base64.b64decode((stdin or "").strip(), validate=True)
+        if ">>" in script:
+            self.host_files[path] = self.host_files.get(path, b"") + data
+        else:
+            self.host_files[path] = data
         rtnval = self._ok()
         return rtnval
 

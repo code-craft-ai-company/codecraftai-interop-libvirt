@@ -40,11 +40,20 @@ from ccai.interop.libvirt.xml.storagepoolxmlcomposer import (
 )
 
 
-# upload_volume stages its payload on the virsh host in base64 chunks of this
-# many raw bytes.  The ICommandRunner stdin contract is text, and an SSH
-# runner may carry stdin inside the remote command line (base64 again), so
-# each chunk is kept well below Linux's 128 KiB per-argument limit.
+# Fallback path only: when the runner does NOT declare private_stdin
+# (runner_capabilities), upload_volume stages its payload on the virsh host
+# in base64 chunks of this many raw bytes.  Such a runner may carry stdin
+# inside the remote command line (base64 again), so each chunk is kept well
+# below Linux's 128 KiB per-argument limit.  A runner that declares
+# private_stdin gets the whole payload in one call on standard input (raw
+# bytes with binary_stdin, base64 text otherwise) and this size is unused.
 UPLOAD_CHUNK_BYTES = 32 * 1024
+
+# The staging scripts, run as ``sh -c <script> sh <staged-path>``.  The path
+# is passed as "$1", never interpolated into the script.
+UPLOAD_STAGE_RAW_SCRIPT = 'cat > "$1"'
+UPLOAD_STAGE_BASE64_SCRIPT = 'base64 -d > "$1"'
+UPLOAD_STAGE_CHUNK_SCRIPT = 'base64 -d >> "$1"'
 
 # The volume formats upload_volume will write raw bytes into.  An empty
 # format is what pools without a format concept (logical, disk) report.
@@ -276,28 +285,39 @@ class VolumesGroup:
               and nothing is written.  Bytes past ``len(content)`` are left
               as they were; an ISO 9660 image is unaffected by them.
 
-            Transport: ``virsh`` runs through the injected command runner,
-            whose stdin is text.  The bytes are therefore sent base64
-            encoded, in :data:`UPLOAD_CHUNK_BYTES` chunks, and decoded into
-            a private ``mktemp`` file (mode 0600, random name) on the host
-            where ``virsh`` runs.  ``virsh vol-upload`` streams that file
-            to libvirt, and the file is removed in a ``finally`` block.  The
-            content never appears in argv, a log line or an exception
-            message.  The host needs a POSIX shell, ``mktemp``, ``base64``,
-            ``wc`` and ``rm``, which every libvirt host has.  The method is
-            meant for small payloads such as seed images: each chunk is one
-            runner call.  These helpers are a documented exception to the
-            virsh-only transport rule (D47).
+            Transport: ``virsh`` runs through the injected command runner.
+            The content is staged in a private ``mktemp`` file (mode 0600,
+            random name) on the host where ``virsh`` runs; ``virsh
+            vol-upload`` streams that file to libvirt, the staged size is
+            checked with ``wc -c`` first, and the file is removed in a
+            ``finally`` block.  How the content reaches the file depends on
+            what the runner declares (``runner_capabilities``):
 
-            Exposure: the content travels inside the commands the runner
-            executes.  A remote SSH runner may carry stdin inside the remote
-            command line, so chunks can briefly appear in the virsh host's
-            process list, and a NoCloud seed may hold secrets (SSH keys, VPN
-            auth keys).  Running ``virsh`` through a local runner with a
-            ``qemu+ssh://`` URI keeps the chunks off the hypervisor host; the
-            bytes then reach it over the libvirt stream.  A later
-            foundations change (a bytes/stdin channel on
-            :class:`ICommandRunner`) will move the content to stdin.
+            * ``private_stdin`` and ``binary_stdin``: the raw bytes go on
+              standard input in one call, ``sh -c 'cat > "$1"'``.
+            * ``private_stdin`` only: base64 text goes on standard input in
+              one call and is decoded remotely, ``sh -c 'base64 -d > "$1"'``.
+            * Neither (the fallback, unchanged from 1.4.0): base64 text in
+              :data:`UPLOAD_CHUNK_BYTES` chunks, one runner call per chunk,
+              ``sh -c 'base64 -d >> "$1"'``.  ``binary_stdin`` without
+              ``private_stdin`` also takes this path.
+
+            The content never appears in argv, a log line or an exception
+            message.  The host needs a POSIX shell, ``mktemp``, ``cat``,
+            ``base64``, ``wc`` and ``rm``, which every libvirt host has.
+            These helpers are a documented exception to the virsh-only
+            transport rule (D47).
+
+            Exposure (fallback path only): a runner that does not declare
+            ``private_stdin`` may carry stdin inside the remote command
+            line, so chunks can briefly appear in the virsh host's process
+            list, and a NoCloud seed may hold secrets (SSH keys, VPN auth
+            keys).  With such a runner, running ``virsh`` through a local
+            runner with a ``qemu+ssh://`` URI keeps the chunks off the
+            hypervisor host; the bytes then reach it over the libvirt
+            stream.  A runner that declares ``private_stdin`` promises the
+            content stays on standard input, out of argv, process lists
+            and logs.
 
             Each command is bounded by ``aspects.connection_timeout``; the
             whole operation (create, stage, upload, clean up) is retried on
@@ -414,6 +434,11 @@ class VolumesGroup:
             Stage ``payload`` in a private temporary file on the virsh host,
             ``vol-upload`` it, and remove the file.
 
+            The payload is written in one standard-input call when the
+            runner declares ``private_stdin`` (raw bytes with
+            ``binary_stdin``, base64 text otherwise), and in
+            :data:`UPLOAD_CHUNK_BYTES` base64 chunks when it does not.
+
             :param pool_name: The owning pool name.
             :param name: The volume name.
             :param payload: The bytes to upload.
@@ -437,16 +462,8 @@ class VolumesGroup:
 
         uploaded = False
         try:
-            offset = 0
-            while offset < len(payload):
-                chunk = payload[offset:offset + UPLOAD_CHUNK_BYTES]
-                encoded = base64.b64encode(chunk).decode("ascii")
-                manager.run_host(
-                    args=["sh", "-c", 'base64 -d >> "$1"', "sh",
-                          staged_path],
-                    stdin=encoded + "\n", aspects=aspects,
-                    description="upload_volume (stage)")
-                offset = offset + len(chunk)
+            self._write_staged_payload(staged_path=staged_path,
+                                       payload=payload, aspects=aspects)
 
             size_output = manager.run_host(
                 args=["wc", "-c", staged_path], aspects=aspects,
@@ -483,6 +500,54 @@ class VolumesGroup:
             err_msg_lines.append("STAGED-PATH: {}".format(staged_path))
             err_msg = os.linesep.join(err_msg_lines)
             raise LibvirtOperationError(err_msg)
+        return
+
+    def _write_staged_payload(self, *, staged_path: str, payload: bytes,
+                              aspects: AspectsNative) -> None:
+        """
+            Write ``payload`` into the staged file on the virsh host.
+
+            The runner's declared capabilities pick the path: one
+            standard-input call when it declares ``private_stdin`` (raw
+            bytes when it also declares ``binary_stdin``, base64 text
+            otherwise); :data:`UPLOAD_CHUNK_BYTES` base64 chunks, one call
+            each, when it does not.
+
+            :param staged_path: The absolute path of the staged file.
+            :param payload: The bytes to write.
+            :param aspects: The :class:`AspectsNative` carrier.
+
+            :raises: :class:`LibvirtOperationError`,
+                :class:`LibvirtConnectionError`
+        """
+        manager = self._connection_manager
+        capabilities = manager.runner_capabilities
+
+        if capabilities.private_stdin is True:
+            if capabilities.binary_stdin is True:
+                manager.run_host(
+                    args=["sh", "-c", UPLOAD_STAGE_RAW_SCRIPT, "sh",
+                          staged_path],
+                    stdin=payload, aspects=aspects,
+                    description="upload_volume (stage)")
+            else:
+                encoded = base64.b64encode(payload).decode("ascii")
+                manager.run_host(
+                    args=["sh", "-c", UPLOAD_STAGE_BASE64_SCRIPT, "sh",
+                          staged_path],
+                    stdin=encoded + "\n", aspects=aspects,
+                    description="upload_volume (stage)")
+        else:
+            offset = 0
+            while offset < len(payload):
+                chunk = payload[offset:offset + UPLOAD_CHUNK_BYTES]
+                encoded = base64.b64encode(chunk).decode("ascii")
+                manager.run_host(
+                    args=["sh", "-c", UPLOAD_STAGE_CHUNK_SCRIPT, "sh",
+                          staged_path],
+                    stdin=encoded + "\n", aspects=aspects,
+                    description="upload_volume (stage)")
+                offset = offset + len(chunk)
         return
 
     def resize_volume(self, *, pool_name: str, name: str,

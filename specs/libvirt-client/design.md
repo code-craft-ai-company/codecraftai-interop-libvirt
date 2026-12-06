@@ -84,10 +84,20 @@ source/packages/ccai/interop/libvirt/
 - Cross-cutting usability commitment §8.1: one transport per package — this is the
   canonical native-binding example.
   Documented exception (D47): `VolumesGroup.upload_volume` stages bytes on the
-  virsh host with `mktemp`, `sh` plus `base64 -d`, `wc -c` and `rm -f` (through
-  the dispatcher) before `virsh vol-upload`, because the `ICommandRunner` stdin
-  contract is text only. Remove it when `ICommandRunner` gains a bytes/stdin
-  channel.
+  virsh host with `mktemp`, `sh` (`cat` or `base64 -d`), `wc -c` and `rm -f`
+  (through the dispatcher) before `virsh vol-upload`, because `vol-upload`
+  reads a file on the host where `virsh` runs. How the bytes reach that file
+  depends on `runner_capabilities(runner)` (foundations 1.4.0, W11):
+  - `private_stdin` + `binary_stdin`: raw bytes on stdin in one call,
+    `sh -c 'cat > "$1"'`.
+  - `private_stdin` only: base64 text on stdin in one call,
+    `sh -c 'base64 -d > "$1"'`.
+  - Neither (fallback; also `binary_stdin` without `private_stdin`): base64
+    text in `UPLOAD_CHUNK_BYTES` (32 KiB) chunks, one call each,
+    `sh -c 'base64 -d >> "$1"'`. Only this path can expose chunks on a remote
+    command line / process list, because such a runner may carry stdin there.
+  The size check (`wc -c`), `vol-upload` and the `rm -f` in `finally` are the
+  same on every path.
 
 ---
 

@@ -19,9 +19,9 @@ __credits__ = []
 
 import os
 
-from typing import List, Optional
+from typing import List, Optional, Union
 
-from ccai.interfaces.icommandrunner import ICommandRunner
+from ccai.interfaces.icommandrunner import ICommandRunner, RunnerCapabilities
 
 from ccai.interop.libvirt.aspectslibvirt import (
     AspectsNative, DEFAULT_LIBVIRT_ASPECTS
@@ -72,6 +72,19 @@ class LibvirtConnectionManager:
             :returns: The connection URI string.
         """
         rtnval = self._credential.uri
+        return rtnval
+
+    @property
+    def runner_capabilities(self) -> RunnerCapabilities:
+        """
+            Return the optional capabilities the injected runner declares.
+            Every flag is ``False`` for a runner that declares nothing, in
+            which case only the plain :class:`ICommandRunner` contract may
+            be used.
+
+            :returns: The runner's :class:`RunnerCapabilities`.
+        """
+        rtnval = self._dispatcher.runner_capabilities
         return rtnval
 
     def _require_open(self) -> None:
@@ -140,7 +153,7 @@ class LibvirtConnectionManager:
         return rtnval
 
     def run_host(self, *, args: List[str], description: str,
-                 stdin: Optional[str] = None,
+                 stdin: Optional[Union[str, bytes]] = None,
                  aspects: AspectsNative = DEFAULT_LIBVIRT_ASPECTS) -> str:
         """
             Run a host helper command (NOT ``virsh``) on the host where
@@ -151,7 +164,8 @@ class LibvirtConnectionManager:
             :param description: A human-readable operation description used
                 in error messages.
             :param stdin: Optional text fed to the command's stdin; never
-                included in an error message.
+                included in an error message.  ``bytes`` only when
+                :attr:`runner_capabilities` declares ``binary_stdin``.
             :param aspects: The :class:`AspectsNative` carrier; its
                 ``connection_timeout`` bounds the command execution.
 
