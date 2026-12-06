@@ -6,8 +6,10 @@
 
     No hypervisor is reachable here.  :class:`MockVirshRunner` emulates the
     ``virsh vol-upload`` command and the host helpers upload_volume uses to
-    stage the payload (``mktemp``, ``sh -c 'base64 -d >> "$1"'``, ``wc -c``,
-    ``rm -f``), and records every argv and stdin that would go on the wire.
+    stage the payload (``mktemp``, ``sh -c 'base64 -d >> "$1"'`` per chunk,
+    or one ``sh -c 'cat > "$1"'`` / ``sh -c 'base64 -d > "$1"'`` on stdin
+    when the runner declares ``private_stdin`` (W11), ``wc -c``, ``rm -f``),
+    and records every argv and stdin that would go on the wire.
 
     .. moduleauthor:: Myron Walker <myron.walker@gmail.com>
 """
@@ -26,6 +28,7 @@ import inspect
 from typing import List, Optional
 
 from ccai.errors.exceptions import SkipError
+from ccai.interfaces.icommandrunner import RunnerCapabilities
 
 from ccai.interop.libvirt.apigroups.volumesgroup import UPLOAD_CHUNK_BYTES
 from ccai.interop.libvirt.aspectslibvirt import AspectsNative
@@ -402,7 +405,266 @@ def test_upload_volume_matches_provisioning_consumer_probe():
     return
 
 
+# ------------------------------------------------------------------
+# W11: private_stdin / binary_stdin runners (foundations 1.4.0)
+# ------------------------------------------------------------------
+
+
+class _PrivateTextStdinRunner(MockVirshRunner):
+    capabilities = RunnerCapabilities(private_stdin=True)
+
+
+class _PrivateBinaryStdinRunner(MockVirshRunner):
+    capabilities = RunnerCapabilities(private_stdin=True, binary_stdin=True)
+
+
+class _BinaryOnlyStdinRunner(MockVirshRunner):
+    # binary_stdin without private_stdin: stdin may still travel on a
+    # remote command line, so the chunk path must be kept.
+    capabilities = RunnerCapabilities(binary_stdin=True)
+
+
+class _UntypedCapabilitiesRunner(MockVirshRunner):
+    # Not a RunnerCapabilities: runner_capabilities() reports no flags.
+    capabilities = {"private_stdin": True, "binary_stdin": True}
+
+
+def _stage_calls(runner: MockVirshRunner) -> List[tuple]:
+    rtnval = [(argv, stdin) for argv, stdin in zip(runner.calls,
+                                                     runner.stdins)
+              if _command(argv) == "sh"]
+    return rtnval
+
+
+def _stdin_runner_classes() -> List[type]:
+    rtnval = [_PrivateTextStdinRunner, _PrivateBinaryStdinRunner]
+    return rtnval
+
+
+def test_upload_volume_private_binary_stdin_sends_raw_bytes_in_one_call():
+    runner = _add_pool(_PrivateBinaryStdinRunner())
+    client = _client(runner)
+    image = _seed_image(3 * UPLOAD_CHUNK_BYTES + 17)
+
+    client.volumes.upload_volume(pool_name="cloudinit", name="seed-a.iso",
+                                 content=image, aspects=ASPECTS)
+
+    stages = _stage_calls(runner)
+    assert len(stages) == 1
+    argv, stdin = stages[0]
+    assert argv[:3] == ["sh", "-c", 'cat > "$1"']
+    assert argv[3] == "sh"
+    assert argv[4].startswith("/tmp/ccai-libvirt-upload.")
+    assert isinstance(stdin, bytes) and stdin == image
+    assert runner.pools["cloudinit"]["volumes"]["seed-a.iso"]["content"] \
+        == image
+    return
+
+
+def test_upload_volume_private_text_stdin_sends_base64_in_one_call():
+    runner = _add_pool(_PrivateTextStdinRunner())
+    client = _client(runner)
+    image = _seed_image(3 * UPLOAD_CHUNK_BYTES + 17)
+
+    client.volumes.upload_volume(pool_name="cloudinit", name="seed-a.iso",
+                                 content=image, aspects=ASPECTS)
+
+    stages = _stage_calls(runner)
+    assert len(stages) == 1
+    argv, stdin = stages[0]
+    assert argv[:3] == ["sh", "-c", 'base64 -d > "$1"']
+    assert isinstance(stdin, str)
+    assert base64.b64decode(stdin) == image
+    assert all(not isinstance(nxt, bytes) for nxt in runner.stdins)
+    assert runner.pools["cloudinit"]["volumes"]["seed-a.iso"]["content"] \
+        == image
+    return
+
+
+def test_upload_volume_binary_stdin_without_private_stdin_keeps_chunks():
+    runner = _add_pool(_BinaryOnlyStdinRunner())
+    client = _client(runner)
+    image = _seed_image(3 * UPLOAD_CHUNK_BYTES + 17)
+
+    client.volumes.upload_volume(pool_name="cloudinit", name="seed-a.iso",
+                                 content=image, aspects=ASPECTS)
+
+    stages = _stage_calls(runner)
+    assert len(stages) == 4
+    for argv, stdin in stages:
+        assert argv[:3] == ["sh", "-c", 'base64 -d >> "$1"']
+        assert isinstance(stdin, str)
+        assert len(base64.b64decode(stdin)) <= UPLOAD_CHUNK_BYTES
+    assert runner.pools["cloudinit"]["volumes"]["seed-a.iso"]["content"] \
+        == image
+    return
+
+
+def test_upload_volume_untyped_capabilities_keep_chunks():
+    runner = _add_pool(_UntypedCapabilitiesRunner())
+    client = _client(runner)
+    image = _seed_image(UPLOAD_CHUNK_BYTES + 1)
+
+    client.volumes.upload_volume(pool_name="cloudinit", name="seed-a.iso",
+                                 content=image, aspects=ASPECTS)
+
+    stages = _stage_calls(runner)
+    assert len(stages) == 2
+    assert all(argv[2] == 'base64 -d >> "$1"' for argv, _ in stages)
+    assert runner.pools["cloudinit"]["volumes"]["seed-a.iso"]["content"] \
+        == image
+    return
+
+
+def test_upload_volume_stdin_path_content_never_in_argv_or_error():
+    marker = SECRET_MARKER.decode("ascii")
+    encoded_marker = base64.b64encode(SECRET_MARKER[:24]).decode("ascii")
+    for runner_class in _stdin_runner_classes():
+        runner = _add_pool(runner_class())
+        runner.fail_commands["vol-upload"] = "cannot upload: denied"
+        client = _client(runner)
+
+        with testbase.raises(LibvirtOperationError) as caught:
+            client.volumes.upload_volume(pool_name="cloudinit",
+                                         name="seed-a.iso",
+                                         content=_seed_image(8192),
+                                         aspects=ASPECTS)
+
+        for argv in runner.calls:
+            assert all(marker not in arg for arg in argv), argv
+            assert all(encoded_marker not in arg for arg in argv), argv
+        assert marker not in str(caught.value)
+        assert encoded_marker not in str(caught.value)
+        assert marker not in repr(caught.value)
+    return
+
+
+def test_upload_volume_stdin_path_removes_staged_file_after_success():
+    for runner_class in _stdin_runner_classes():
+        runner = _add_pool(runner_class())
+        client = _client(runner)
+
+        client.volumes.upload_volume(pool_name="cloudinit",
+                                     name="seed-a.iso",
+                                     content=_seed_image(8192),
+                                     aspects=ASPECTS)
+
+        assert runner.host_files == {}, runner_class.__name__
+        assert "rm" in _commands(runner)
+    return
+
+
+def test_upload_volume_stdin_path_removes_staged_file_on_failures():
+    for runner_class in _stdin_runner_classes():
+        for failing in ("sh", "vol-upload"):
+            runner = _add_pool(runner_class())
+            runner.fail_commands[failing] = "write error: No space left"
+            client = _client(runner)
+
+            with testbase.raises(LibvirtOperationError):
+                client.volumes.upload_volume(pool_name="cloudinit",
+                                             name="seed-a.iso",
+                                             content=_seed_image(8192),
+                                             aspects=ASPECTS)
+
+            assert runner.host_files == {}, (runner_class.__name__, failing)
+            assert "rm" in _commands(runner)
+    return
+
+
+def test_upload_volume_stdin_path_still_checks_staged_size():
+    for runner_class in _stdin_runner_classes():
+
+        class _TruncatingRunner(runner_class):
+            def _cmd_wc(self, args, stdin):
+                rtnval = self._ok("1 {}\n".format(args[-1]))
+                return rtnval
+
+        runner = _add_pool(_TruncatingRunner())
+        client = _client(runner)
+
+        with testbase.raises(LibvirtOperationError) as caught:
+            client.volumes.upload_volume(pool_name="cloudinit",
+                                         name="seed-a.iso",
+                                         content=_seed_image(8192),
+                                         aspects=ASPECTS)
+
+        assert "wrong size" in str(caught.value)
+        assert "vol-upload" not in _commands(runner)
+        assert runner.host_files == {}
+    return
+
+
+def test_upload_volume_stdin_path_bounds_every_command_by_timeout():
+    for runner_class in _stdin_runner_classes():
+
+        class _TimeoutRecordingRunner(runner_class):
+            def __init__(self) -> None:
+                super().__init__()
+                self.timeouts: List[Optional[float]] = []
+                return
+
+            def run(self, args, **kwargs):
+                self.timeouts.append(kwargs.get("timeout", None))
+                rtnval = super().run(args, **kwargs)
+                return rtnval
+
+        runner = _add_pool(_TimeoutRecordingRunner())
+        client = _client(runner)
+        aspects = AspectsNative(completion_interval=0.01,
+                                completion_timeout=0.2,
+                                retry_interval=0.01, max_attempts=1,
+                                connection_timeout=9.0)
+
+        client.volumes.upload_volume(pool_name="cloudinit",
+                                     name="seed-a.iso",
+                                     content=_seed_image(4096),
+                                     aspects=aspects)
+
+        assert len(runner.timeouts) > 0
+        assert all(t == 9.0 for t in runner.timeouts), runner.timeouts
+    return
+
+
+def test_upload_volume_stdin_path_retries_connection_failure():
+    for runner_class in _stdin_runner_classes():
+        runner = _add_pool(runner_class())
+        client = _client(runner)
+        image = _seed_image(4096)
+        runner.fail_next_n = 1
+
+        client.volumes.upload_volume(pool_name="cloudinit",
+                                     name="seed-a.iso", content=image,
+                                     aspects=ASPECTS)
+
+        assert runner.pools["cloudinit"]["volumes"]["seed-a.iso"][
+            "content"] == image
+    return
+
+
+def test_manager_reports_runner_capabilities():
+    declared = _client(_PrivateBinaryStdinRunner())
+    plain = _client(MockVirshRunner())
+    untyped = _client(_UntypedCapabilitiesRunner())
+
+    caps = declared.volumes._connection_manager.runner_capabilities
+    assert caps.private_stdin is True and caps.binary_stdin is True
+    assert plain.volumes._connection_manager.runner_capabilities \
+        == RunnerCapabilities()
+    assert untyped.volumes._connection_manager.runner_capabilities \
+        == RunnerCapabilities()
+    return
+
+
 def test_upload_volume_on_real_libvirt_host():
     raise SkipError("Needs a reachable libvirt host with a dir pool; "
                     "upload a NoCloud seed with upload_volume, attach it "
                     "as a cdrom and check cloud-init reads it.")
+
+
+def test_upload_volume_over_private_stdin_runner_on_real_host():
+    raise SkipError("Needs a reachable libvirt host and a runner that "
+                    "declares private_stdin (and binary_stdin): upload a "
+                    "seed with upload_volume and check vol-download returns "
+                    "identical bytes and no chunk appears in the host's "
+                    "process list.")

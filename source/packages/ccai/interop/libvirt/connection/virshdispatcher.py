@@ -10,9 +10,10 @@
     place in the package that executes commands — the "one transport per
     package" rule holds, with ``virsh`` over an injected command runner as
     the single transport.  Documented exception (D47): ``dispatch_host`` /
-    ``run_host_checked`` run the ``mktemp`` / ``sh`` + ``base64`` / ``wc`` /
-    ``rm`` helpers that ``VolumesGroup.upload_volume`` needs to stage bytes,
-    because the :class:`ICommandRunner` stdin contract is text only.
+    ``run_host_checked`` run the ``mktemp`` / ``sh`` (``cat`` or
+    ``base64 -d``) / ``wc`` / ``rm`` helpers that
+    ``VolumesGroup.upload_volume`` needs to stage bytes in a file that
+    ``virsh vol-upload`` can read.
 
     .. moduleauthor:: Myron Walker <myron.walker@gmail.com>
 """
@@ -24,9 +25,11 @@ __credits__ = []
 
 import os
 
-from typing import List, Optional
+from typing import List, Optional, Union
 
-from ccai.interfaces.icommandrunner import ICommandRunner, RunResult
+from ccai.interfaces.icommandrunner import (
+    ICommandRunner, RunnerCapabilities, RunResult, runner_capabilities
+)
 
 from ccai.interop.libvirt.exceptions.libvirtconnectionerror import (
     LibvirtConnectionError
@@ -116,6 +119,18 @@ class VirshDispatcher:
         rtnval = self._uri
         return rtnval
 
+    @property
+    def runner_capabilities(self) -> RunnerCapabilities:
+        """
+            Return the optional capabilities the injected runner declares
+            (see :func:`ccai.interfaces.icommandrunner.runner_capabilities`).
+            Every flag is ``False`` for a runner that declares nothing.
+
+            :returns: The runner's :class:`RunnerCapabilities`.
+        """
+        rtnval = runner_capabilities(self._runner)
+        return rtnval
+
     def _build_argv(self, *, args: List[str]) -> List[str]:
         """
             Build the full argv for a ``virsh`` invocation.
@@ -171,7 +186,7 @@ class VirshDispatcher:
         return rtnval
 
     def dispatch_host(self, *, args: List[str],
-                      stdin: Optional[str] = None,
+                      stdin: Optional[Union[str, bytes]] = None,
                       timeout: Optional[float] = None) -> RunResult:
         """
             Run a host helper command (NOT ``virsh``) through the same
@@ -179,14 +194,14 @@ class VirshDispatcher:
             failure.
 
             The only use is staging a binary payload for ``virsh
-            vol-upload``: the :class:`ICommandRunner` stdin contract is
-            text, so bytes are sent base64-encoded and decoded into a
-            private temporary file next to ``virsh`` (see
-            :meth:`VolumesGroup.upload_volume`).  The argv is passed as
-            given — no ``virsh --connect`` prefix.
+            vol-upload`` in a private temporary file next to ``virsh``
+            (see :meth:`VolumesGroup.upload_volume`).  The argv is passed
+            as given — no ``virsh --connect`` prefix.
 
             :param args: The helper command and its arguments.
             :param stdin: Optional text fed to the command's stdin.
+                ``bytes`` only when :attr:`runner_capabilities` declares
+                ``binary_stdin``; the caller checks.
             :param timeout: Optional command timeout in seconds.
 
             :returns: The raw :class:`RunResult`.
@@ -195,7 +210,7 @@ class VirshDispatcher:
         return rtnval
 
     def run_host_checked(self, *, args: List[str],
-                         stdin: Optional[str] = None,
+                         stdin: Optional[Union[str, bytes]] = None,
                          timeout: Optional[float] = None,
                          description: str) -> str:
         """
@@ -203,7 +218,8 @@ class VirshDispatcher:
             on failure exactly as :meth:`run_checked` does.
 
             :param args: The helper command and its arguments.
-            :param stdin: Optional text fed to the command's stdin.  It is
+            :param stdin: Optional text (or ``bytes``, see
+                :meth:`dispatch_host`) fed to the command's stdin.  It is
                 never included in an error message.
             :param timeout: Optional command timeout in seconds.
             :param description: A human-readable operation description used

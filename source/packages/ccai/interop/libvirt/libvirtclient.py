@@ -47,8 +47,9 @@ class LibvirtClient:
         so nothing libvirt-related needs to be installed where this
         client runs.  The "one transport per package" rule holds, with
         ``virsh`` over the runner as the single transport (one documented
-        exception: ``volumes.upload_volume`` stages bytes with POSIX helper
-        commands, because runner stdin is text only).
+        exception: ``volumes.upload_volume`` stages bytes in a file on the
+        virsh host with POSIX helper commands, over standard input when the
+        runner declares ``private_stdin``, in base64 chunks otherwise).
 
         The API surface is split into six groups — host, networks,
         storage pools, volumes, domains, and snapshots — each reachable
